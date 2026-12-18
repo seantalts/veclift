@@ -1,0 +1,3 @@
+# Google C++ style; include order is left as written.
+BasedOnStyle: Google
+SortIncludes: Never
