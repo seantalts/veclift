@@ -60,27 +60,6 @@ using MncSmallFwdFn = int (*)(const double* y, const double* mu,
                               const double* l, double* scratch,
                               double* out_quad, int32_t flags);
 
-struct GenPotrfArgs {
-  int64_t n;
-  const double* a;
-  int64_t lda;
-  double* l;
-  int64_t ldl;
-  double sym_tol;
-};
-using PotrfGenFn = int (*)(const GenPotrfArgs*);
-
-struct GenCholBwdArgs {
-  int64_t n;
-  const double* l;
-  int64_t ldl;
-  const double* out_adj;
-  int64_t ld_out;
-  double* in_adj;
-  int64_t ld_in;
-};
-using CholBwdGenFn = int (*)(const GenCholBwdArgs*);
-
 struct GenSpdFwdArgs {
   int64_t n;
   int64_t k;
@@ -173,19 +152,8 @@ struct GenQrBwdArgs {
 };
 using QrBwdGenFn = int (*)(const GenQrBwdArgs*);
 
-struct GenMncArgs {
-  int64_t n;
-  const double* y;
-  const double* mu;
-  const double* l;
-  double* scratch;
-  double* out_quad;
-  int32_t flags;  // bits 0..2 = mask, bit 3 = record
-};
-using MncGenFn = int (*)(const GenMncArgs*);
-
 struct SmallKernels {
-  std::vector<mj::OwnedExecMem> mems;
+  mj::OwnedExecSlab slab;
 
   SmallKernels() = default;
   SmallKernels(const SmallKernels&) = delete;
@@ -200,8 +168,6 @@ struct SmallKernels {
   QrSolveSmallBwdFn qr_bwd[5] = {};
   MncSmallFwdFn mnc_fwd[5] = {};
 
-  PotrfGenFn potrf_gen = nullptr;
-  CholBwdGenFn chol_bwd_gen = nullptr;
   SpdFwdGenFn spd_l_fwd_gen = nullptr;
   SpdFwdGenFn spd_r_fwd_gen = nullptr;
   SpdBwdGenFn spd_l_bwd_gen = nullptr;
@@ -211,7 +177,6 @@ struct SmallKernels {
   OrgqrGenFn orgqr_gen = nullptr;
   QrFwdGenFn qr_fwd_gen = nullptr;
   QrBwdGenFn qr_bwd_gen = nullptr;
-  MncGenFn mnc_fwd_gen = nullptr;
 
   Info info{};
 };
@@ -221,10 +186,6 @@ mj::OnceCache<SmallKernels> g_cache;
 // Hot path uses veclift::epoch_now() (single atomic load, zero syscall).
 
 // ---- IR helpers -----------------------------------------------------------
-
-inline mj::Value ir_ptr_off(mj::Builder& b, mj::Value base, mj::Value idx) {
-  return b.add(base, b.shl(idx, b.ci64(3)));
-}
 
 inline mj::Value ir_load_d(mj::Builder& b, mj::Value base, mj::Value idx,
                            mj::MemTag tag = {}) {
@@ -263,6 +224,28 @@ inline mj::Value ir_is_bad_scale(mj::Builder& b, mj::Value max_abs) {
 
 inline mj::Value ir_max2(mj::Builder& b, mj::Value a, mj::Value c) {
   return b.select(b.cmp(mj::Cond::Ge, a, c), a, c);
+}
+
+inline mj::Value ir_min2(mj::Builder& b, mj::Value a, mj::Value c) {
+  return b.select(b.cmp(mj::Cond::Le, a, c), a, c);
+}
+
+inline void emit_diag_cond_trap(mj::Builder& b, mj::Value min_v,
+                                mj::Value max_v, double tol) {
+  b.trap_if(b.cmp(mj::Cond::Le, min_v, b.mul(b.cf64(tol), max_v)), 1);
+}
+
+inline void emit_diag_cond_trap_small(mj::Builder& b, int n,
+                                      const mj::Value diag[4], bool take_abs,
+                                      double tol) {
+  mj::Value max_v = take_abs ? b.abs(diag[0]) : diag[0];
+  mj::Value min_v = max_v;
+  for (int j = 1; j < n; ++j) {
+    const mj::Value d = take_abs ? b.abs(diag[j]) : diag[j];
+    max_v = ir_max2(b, max_v, d);
+    min_v = ir_min2(b, d, min_v);
+  }
+  emit_diag_cond_trap(b, min_v, max_v, tol);
 }
 
 inline mj::Value ir_idx2d(mj::Builder& b, mj::Value r, mj::Value c,
@@ -481,12 +464,9 @@ bool build_potrf_small(const mj::Target& target, int n, mj::Code& code,
   const mj::Value sym_tol = b.arg(2);
   mj::Value L[4][4];
   emit_potrf_regs(b, n, a_ptr, /*check_sym=*/true, sym_tol, L);
-  mj::Value max_l = L[0][0], min_l = L[0][0];
-  for (int j = 1; j < n; ++j) {
-    max_l = ir_max2(b, max_l, L[j][j]);
-    min_l = b.select(b.cmp(mj::Cond::Le, L[j][j], min_l), L[j][j], min_l);
-  }
-  b.trap_if(b.cmp(mj::Cond::Le, min_l, b.mul(b.cf64(1e-2), max_l)), 1);
+  mj::Value diag[4];
+  for (int j = 0; j < n; ++j) diag[j] = L[j][j];
+  emit_diag_cond_trap_small(b, n, diag, /*take_abs=*/false, 1e-2);
   const mj::Value zero = b.cf64(0.0);
   for (int c = 0; c < n; ++c) {
     for (int r = 0; r < n; ++r) {
@@ -609,8 +589,8 @@ bool build_spd_solve_right_fwd_small(const mj::Target& target, int n,
   return compile_fn(fn, target, code, err);
 }
 
-bool build_spd_solve_left_bwd_small(const mj::Target& target, int n,
-                                    mj::Code& code, std::string* err) {
+bool build_spd_solve_bwd_small(const mj::Target& target, int n, bool left,
+                               mj::Code& code, std::string* err) {
   mj::Function fn;
   const mj::Sig sig{mj::Type::I32,
                     {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
@@ -629,32 +609,37 @@ bool build_spd_solve_left_bwd_small(const mj::Target& target, int n,
 
   mj::Value L[4][4];
   emit_potrf_regs(b, n, a_ptr, /*check_sym=*/false, b.cf64(0.0), L);
+  const mj::MemTag tag_s{/*alias=*/15, false, false};
+  const mj::Value n_v = left ? b.ci64(n) : mj::Value{};
+  auto elem_idx = [&](mj::Value outer, int inner) -> mj::Value {
+    if (left) return b.add(outer, b.ci64(inner));
+    return b.add(outer, b.mul(b.ci64(inner), k));
+  };
 
-  const mj::Value n_v = b.ci64(n);
   ir_if_else(
       b, dvd_var,
       [&]() {
-        // Solve A * Y = G column by column; accumulate adj_b += Y and
-        // adj_a -= Y * X^T.
+        // Left:  solve A * Y = G by column; adj_b += Y, adj_a -= Y * X^T.
+        // Right: solve Y * A = G by row;    adj_b += Y, adj_a -= Y^T * X.
         const mj::Value rhs_buf = b.alloca_(static_cast<uint32_t>(n * n * 8));
-        const mj::MemTag tag_s{/*alias=*/15, false, false};
         for (int p = 0; p < n * n; ++p)
           b.store(b.cf64(0.0), rhs_buf, p * 8, tag_s);
-        ir_for(b, b.ci64(0), k, [&](mj::Value j) {
-          const mj::Value off = b.mul(j, n_v);
+        ir_for(b, b.ci64(0), k, [&](mj::Value outer_i) {
+          const mj::Value outer = left ? b.mul(outer_i, n_v) : outer_i;
           mj::Value gv[4], zv[4], yv[4];
-          for (int r = 0; r < n; ++r)
-            gv[r] = ir_load_d(b, g_ptr, b.add(off, b.ci64(r)));
+          for (int i = 0; i < n; ++i)
+            gv[i] = ir_load_d(b, g_ptr, elem_idx(outer, i));
           emit_fwd_sub_regs(b, n, L, gv, zv);
           emit_bwd_sub_lt_regs(b, n, L, zv, yv);
-          for (int r = 0; r < n; ++r) {
-            const mj::Value cur = ir_load_d(b, ab_ptr, b.add(off, b.ci64(r)));
-            ir_store_d(b, b.add(cur, yv[r]), ab_ptr, b.add(off, b.ci64(r)));
+          for (int i = 0; i < n; ++i) {
+            const mj::Value idx = elem_idx(outer, i);
+            const mj::Value cur = ir_load_d(b, ab_ptr, idx);
+            ir_store_d(b, b.add(cur, yv[i]), ab_ptr, idx);
           }
           ir_if(b, div_var, [&]() {
             mj::Value xv[4];
             for (int c = 0; c < n; ++c)
-              xv[c] = ir_load_d(b, x_ptr, b.add(off, b.ci64(c)));
+              xv[c] = ir_load_d(b, x_ptr, elem_idx(outer, c));
             for (int c = 0; c < n; ++c) {
               for (int r = 0; r < n; ++r) {
                 const int p = r + c * n;
@@ -674,18 +659,19 @@ bool build_spd_solve_left_bwd_small(const mj::Target& target, int n,
         });
       },
       [&]() {
-        // Divisor-only: RHS = G * X^T (n x n), solve A * W = RHS, adj_a -= W.
+        // Divisor-only: accumulate RHS = G * X^T (left) or G^T * X (right),
+        // solve A * W = RHS (or W * A = RHS), and update adj_a -= W.
         ir_if(b, div_var, [&]() {
           const mj::Value rhs_buf = b.alloca_(static_cast<uint32_t>(n * n * 8));
-          const mj::MemTag tag_s{/*alias=*/15, false, false};
           for (int p = 0; p < n * n; ++p)
             b.store(b.cf64(0.0), rhs_buf, p * 8, tag_s);
-          ir_for(b, b.ci64(0), k, [&](mj::Value j) {
-            const mj::Value off = b.mul(j, n_v);
+          ir_for(b, b.ci64(0), k, [&](mj::Value outer_i) {
+            const mj::Value outer = left ? b.mul(outer_i, n_v) : outer_i;
             mj::Value gv[4], xv[4];
-            for (int r = 0; r < n; ++r) {
-              gv[r] = ir_load_d(b, g_ptr, b.add(off, b.ci64(r)));
-              xv[r] = ir_load_d(b, x_ptr, b.add(off, b.ci64(r)));
+            for (int i = 0; i < n; ++i) {
+              const mj::Value idx = elem_idx(outer, i);
+              gv[i] = ir_load_d(b, g_ptr, idx);
+              xv[i] = ir_load_d(b, x_ptr, idx);
             }
             for (int c = 0; c < n; ++c) {
               for (int r = 0; r < n; ++r) {
@@ -706,111 +692,6 @@ bool build_spd_solve_left_bwd_small(const mj::Target& target, int n,
               const int p = r + c * n;
               const mj::Value cur = b.load(mj::Type::F64, aa_ptr, p * 8);
               b.store(b.sub(cur, wv[r]), aa_ptr, p * 8);
-            }
-          }
-        });
-      });
-
-  b.ret(b.ci32(0));
-  return compile_fn(fn, target, code, err);
-}
-
-bool build_spd_solve_right_bwd_small(const mj::Target& target, int n,
-                                     mj::Code& code, std::string* err) {
-  const int lanes = target.f64_lanes();
-  mj::Function fn;
-  const mj::Sig sig{mj::Type::I32,
-                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
-                     mj::Type::I64, mj::Type::I64, mj::Type::I32},
-                    0b0111110};
-  mj::Builder b(fn, lanes, sig);
-  const mj::Value k = b.arg(0);
-  const mj::Value a_ptr = b.arg(1);
-  const mj::Value x_ptr = b.arg(2);
-  const mj::Value g_ptr = b.arg(3);
-  const mj::Value aa_ptr = b.arg(4);
-  const mj::Value ab_ptr = b.arg(5);
-  const mj::Value flags = b.arg(6);
-  const mj::Value div_var = b.band(flags, b.ci32(1));
-  const mj::Value dvd_var = b.band(flags, b.ci32(2));
-
-  mj::Value L[4][4];
-  emit_potrf_regs(b, n, a_ptr, /*check_sym=*/false, b.cf64(0.0), L);
-  const mj::MemTag tag_s{/*alias=*/15, false, false};
-
-  ir_if_else(
-      b, dvd_var,
-      [&]() {
-        // Solve Y * A = G directly on rows (no transpose!).
-        // adj_b += Y, and if div_var: adj_a -= Y^T * X.
-        const mj::Value acc_buf = b.alloca_(static_cast<uint32_t>(n * n * 8));
-        for (int p = 0; p < n * n; ++p)
-          b.store(b.cf64(0.0), acc_buf, p * 8, tag_s);
-        ir_for(b, b.ci64(0), k, [&](mj::Value r) {
-          mj::Value gs[4], zs[4], ys[4];
-          for (int c = 0; c < n; ++c)
-            gs[c] = ir_load_d(b, g_ptr, b.add(r, b.mul(b.ci64(c), k)));
-          emit_fwd_sub_regs(b, n, L, gs, zs);
-          emit_bwd_sub_lt_regs(b, n, L, zs, ys);
-          for (int c = 0; c < n; ++c) {
-            const mj::Value idx = b.add(r, b.mul(b.ci64(c), k));
-            const mj::Value cur = ir_load_d(b, ab_ptr, idx);
-            ir_store_d(b, b.add(cur, ys[c]), ab_ptr, idx);
-          }
-          ir_if(b, div_var, [&]() {
-            mj::Value xs[4];
-            for (int c = 0; c < n; ++c)
-              xs[c] = ir_load_d(b, x_ptr, b.add(r, b.mul(b.ci64(c), k)));
-            for (int c = 0; c < n; ++c) {
-              for (int i = 0; i < n; ++i) {
-                const int p = i + c * n;
-                const mj::Value cur =
-                    b.load(mj::Type::F64, acc_buf, p * 8, tag_s);
-                b.store(b.add(cur, b.mul(ys[i], xs[c])), acc_buf, p * 8, tag_s);
-              }
-            }
-          });
-        });
-        ir_if(b, div_var, [&]() {
-          for (int p = 0; p < n * n; ++p) {
-            const mj::Value acc = b.load(mj::Type::F64, acc_buf, p * 8, tag_s);
-            const mj::Value cur = b.load(mj::Type::F64, aa_ptr, p * 8);
-            b.store(b.sub(cur, acc), aa_ptr, p * 8);
-          }
-        });
-      },
-      [&]() {
-        // Divisor-only: RHS = G^T * X (n x n), solve W * A = RHS, adj_a -= W.
-        ir_if(b, div_var, [&]() {
-          const mj::Value rhs_buf = b.alloca_(static_cast<uint32_t>(n * n * 8));
-          for (int p = 0; p < n * n; ++p)
-            b.store(b.cf64(0.0), rhs_buf, p * 8, tag_s);
-          ir_for(b, b.ci64(0), k, [&](mj::Value r) {
-            mj::Value gs[4], xs[4];
-            for (int c = 0; c < n; ++c) {
-              gs[c] = ir_load_d(b, g_ptr, b.add(r, b.mul(b.ci64(c), k)));
-              xs[c] = ir_load_d(b, x_ptr, b.add(r, b.mul(b.ci64(c), k)));
-            }
-            for (int c = 0; c < n; ++c) {
-              for (int i = 0; i < n; ++i) {
-                const int p = i + c * n;
-                const mj::Value cur =
-                    b.load(mj::Type::F64, rhs_buf, p * 8, tag_s);
-                b.store(b.add(cur, b.mul(gs[i], xs[c])), rhs_buf, p * 8, tag_s);
-              }
-            }
-          });
-          // Solve col c of A * W = RHS where RHS(r, c) = (G^T * X)(r, c).
-          for (int c = 0; c < n; ++c) {
-            mj::Value rs[4], zs[4], ws[4];
-            for (int r = 0; r < n; ++r)
-              rs[r] = b.load(mj::Type::F64, rhs_buf, (r + c * n) * 8, tag_s);
-            emit_fwd_sub_regs(b, n, L, rs, zs);
-            emit_bwd_sub_lt_regs(b, n, L, zs, ws);
-            for (int r = 0; r < n; ++r) {
-              const int p = r + c * n;
-              const mj::Value cur = b.load(mj::Type::F64, aa_ptr, p * 8);
-              b.store(b.sub(cur, ws[r]), aa_ptr, p * 8);
             }
           }
         });
@@ -876,6 +757,34 @@ void emit_qr_regs(mj::Builder& b, int n, mj::Value A[4][4], mj::Value tau[4]) {
   }
 }
 
+// Applies Householder reflector H_j = I - tau_j * v_j * v_j^T in registers
+// (skipping tau_j == 0 so zero * Inf cannot turn finite entries into NaN).
+void emit_apply_reflector_regs(mj::Builder& b, int n, int j,
+                               const mj::Value qr[4][4], mj::Value tau_j,
+                               mj::Value vec[4]) {
+  const mj::Value nz = b.cmp(mj::Cond::Ne, tau_j, b.cf64(0.0));
+  std::vector<mj::Value> old_v, new_v;
+  std::vector<mj::Type> v_types;
+  for (int i = j; i < n; ++i) {
+    old_v.push_back(vec[i]);
+    v_types.push_back(mj::Type::F64);
+  }
+  const mj::Block apply = b.block({});
+  const mj::Block merge = b.block(v_types);
+  b.br_cond(nz, apply, {}, merge, old_v);
+  b.set_block(apply);
+  mj::Value dot = vec[j];
+  for (int i = j + 1; i < n; ++i) dot = b.add(dot, b.mul(qr[i][j], vec[i]));
+  const mj::Value s = b.mul(tau_j, dot);
+  new_v.push_back(b.sub(vec[j], s));
+  for (int i = j + 1; i < n; ++i)
+    new_v.push_back(b.sub(vec[i], b.mul(s, qr[i][j])));
+  b.br(merge, new_v);
+  b.set_block(merge);
+  for (int i = j; i < n; ++i)
+    vec[i] = b.param(merge, static_cast<size_t>(i - j));
+}
+
 bool build_qr_solve_fwd_small(const mj::Target& target, int n, mj::Code& code,
                               std::string* err) {
   mj::Function fn;
@@ -901,14 +810,9 @@ bool build_qr_solve_fwd_small(const mj::Target& target, int n, mj::Code& code,
   // Fall back to LAPACK on ill-conditioned R (min |r_ii| <= 1e-4 * max |r_ii|)
   // so ill-conditioned solves (e.g. Hilbert matrices) retain LAPACK exact
   // rounding and accuracy contract.
-  mj::Value max_r = b.abs(A[0][0]);
-  mj::Value min_r = max_r;
-  for (int j = 1; j < n; ++j) {
-    const mj::Value ar = b.abs(A[j][j]);
-    max_r = ir_max2(b, max_r, ar);
-    min_r = b.select(b.cmp(mj::Cond::Le, ar, min_r), ar, min_r);
-  }
-  b.trap_if(b.cmp(mj::Cond::Le, min_r, b.mul(b.cf64(1e-4), max_r)), 1);
+  mj::Value diag[4];
+  for (int j = 0; j < n; ++j) diag[j] = A[j][j];
+  emit_diag_cond_trap_small(b, n, diag, /*take_abs=*/true, 1e-4);
 
   const mj::Value has_qr = b.cmp(mj::Cond::Ne, qr_out, b.ci64(0));
   const mj::Value has_tau = b.cmp(mj::Cond::Ne, tau_out, b.ci64(0));
@@ -924,31 +828,9 @@ bool build_qr_solve_fwd_small(const mj::Target& target, int n, mj::Code& code,
     mj::Value w[4];
     for (int r = 0; r < n; ++r)
       w[r] = ir_load_d(b, b_ptr, b.add(off, b.ci64(r)));
-    // Apply Q^T = H_{n-2} ... H_0, skipping identity reflectors (tau == 0)
-    // so zero * Inf cannot turn finite entries into NaN.
-    for (int j = 0; j < n - 1; ++j) {
-      const mj::Value nz = b.cmp(mj::Cond::Ne, tau[j], b.cf64(0.0));
-      std::vector<mj::Value> old_w, new_w;
-      std::vector<mj::Type> w_types;
-      for (int i = j; i < n; ++i) {
-        old_w.push_back(w[i]);
-        w_types.push_back(mj::Type::F64);
-      }
-      const mj::Block apply = b.block({});
-      const mj::Block merge = b.block(w_types);
-      b.br_cond(nz, apply, {}, merge, old_w);
-      b.set_block(apply);
-      mj::Value dot = w[j];
-      for (int i = j + 1; i < n; ++i) dot = b.add(dot, b.mul(A[i][j], w[i]));
-      const mj::Value s = b.mul(tau[j], dot);
-      new_w.push_back(b.sub(w[j], s));
-      for (int i = j + 1; i < n; ++i)
-        new_w.push_back(b.sub(w[i], b.mul(s, A[i][j])));
-      b.br(merge, new_w);
-      b.set_block(merge);
-      for (int i = j; i < n; ++i)
-        w[i] = b.param(merge, static_cast<size_t>(i - j));
-    }
+    // Apply Q^T = H_{n-2} ... H_0.
+    for (int j = 0; j < n - 1; ++j)
+      emit_apply_reflector_regs(b, n, j, A, tau[j], w);
     // Back-substitute R * x = w
     mj::Value xv[4];
     for (int i = n - 1; i >= 0; --i) {
@@ -1035,31 +917,9 @@ bool build_qr_solve_bwd_small(const mj::Target& target, int n, mj::Code& code,
       for (int c = 0; c < i; ++c) s = b.sub(s, b.mul(QR[c][i], z[c]));
       z[i] = b.div(s, QR[i][i]);
     }
-    // Apply Q = H_0 H_1 ... H_{n-2} (so run j = n-2 down to 0), skipping
-    // identity reflectors (tau == 0) so zero * Inf cannot produce NaN.
-    for (int j = n - 2; j >= 0; --j) {
-      const mj::Value nz = b.cmp(mj::Cond::Ne, tau[j], b.cf64(0.0));
-      std::vector<mj::Value> old_z, new_z;
-      std::vector<mj::Type> z_types;
-      for (int i = j; i < n; ++i) {
-        old_z.push_back(z[i]);
-        z_types.push_back(mj::Type::F64);
-      }
-      const mj::Block apply = b.block({});
-      const mj::Block merge = b.block(z_types);
-      b.br_cond(nz, apply, {}, merge, old_z);
-      b.set_block(apply);
-      mj::Value dot = z[j];
-      for (int i = j + 1; i < n; ++i) dot = b.add(dot, b.mul(QR[i][j], z[i]));
-      const mj::Value s = b.mul(tau[j], dot);
-      new_z.push_back(b.sub(z[j], s));
-      for (int i = j + 1; i < n; ++i)
-        new_z.push_back(b.sub(z[i], b.mul(s, QR[i][j])));
-      b.br(merge, new_z);
-      b.set_block(merge);
-      for (int i = j; i < n; ++i)
-        z[i] = b.param(merge, static_cast<size_t>(i - j));
-    }
+    // Apply Q = H_0 H_1 ... H_{n-2} (so run j = n-2 down to 0).
+    for (int j = n - 2; j >= 0; --j)
+      emit_apply_reflector_regs(b, n, j, QR, tau[j], z);
     ir_if(b, dvd_var, [&]() {
       for (int r = 0; r < n; ++r) {
         const mj::Value idx = b.add(off, b.ci64(r));
@@ -1297,123 +1157,6 @@ void emit_spd_solve_vec_gen(mj::Builder& b, mj::Value n, mj::Value l_buf,
   });
 }
 
-bool build_potrf_gen(const mj::Target& target, mj::Code& code,
-                     std::string* err) {
-  mj::Function fn;
-  const mj::Sig sig{mj::Type::I32, {mj::Type::I64}, 0b1};
-  mj::Builder b(fn, target.f64_lanes(), sig);
-  const mj::Value p = b.arg(0);
-  const mj::Value n = b.load(mj::Type::I64, p, 0);
-  const mj::Value a_ptr = b.load(mj::Type::I64, p, 8);
-  const mj::Value lda = b.load(mj::Type::I64, p, 16);
-  const mj::Value l_ptr = b.load(mj::Type::I64, p, 24);
-  const mj::Value ldl = b.load(mj::Type::I64, p, 32);
-  const mj::Value sym_tol = b.load(mj::Type::F64, p, 40);
-
-  const mj::MemTag tag_s{/*alias=*/15, false, false};
-  const mj::Value l_buf = b.alloca_(kMaxDim * kMaxDim * 8, 16);
-  emit_potrf_gen(b, n, a_ptr, lda, l_buf, /*check_sym=*/true, sym_tol, tag_s);
-  const mj::Value l0 = ir_load_d(b, l_buf, b.ci64(0), tag_s);
-  const mj::Value max_l =
-      ir_fold(b, b.ci64(1), n, l0, [&](mj::Value i, mj::Value acc) {
-        return ir_max2(b, acc,
-                       ir_load_d(b, l_buf, ir_idx2d(b, i, i, n), tag_s));
-      });
-  const mj::Value min_l =
-      ir_fold(b, b.ci64(1), n, l0, [&](mj::Value i, mj::Value acc) {
-        const mj::Value v = ir_load_d(b, l_buf, ir_idx2d(b, i, i, n), tag_s);
-        return b.select(b.cmp(mj::Cond::Le, v, acc), v, acc);
-      });
-  b.trap_if(b.cmp(mj::Cond::Le, min_l, b.mul(b.cf64(1e-2), max_l)), 1);
-
-  ir_for(b, b.ci64(0), n, [&](mj::Value c) {
-    ir_for(b, b.ci64(0), c, [&](mj::Value r) {
-      ir_store_d(b, b.cf64(0.0), l_ptr, ir_idx2d(b, r, c, ldl));
-    });
-    ir_for(b, c, n, [&](mj::Value r) {
-      const mj::Value v = ir_load_d(b, l_buf, ir_idx2d(b, r, c, n), tag_s);
-      ir_store_d(b, v, l_ptr, ir_idx2d(b, r, c, ldl));
-    });
-  });
-  b.ret(b.ci32(0));
-  return compile_fn(fn, target, code, err);
-}
-
-bool build_chol_bwd_gen(const mj::Target& target, mj::Code& code,
-                        std::string* err) {
-  mj::Function fn;
-  const mj::Sig sig{mj::Type::I32, {mj::Type::I64}, 0b1};
-  mj::Builder b(fn, target.f64_lanes(), sig);
-  const mj::Value p = b.arg(0);
-  const mj::Value n = b.load(mj::Type::I64, p, 0);
-  const mj::Value l_ptr = b.load(mj::Type::I64, p, 8);
-  const mj::Value ldl = b.load(mj::Type::I64, p, 16);
-  const mj::Value out_adj = b.load(mj::Type::I64, p, 24);
-  const mj::Value ld_out = b.load(mj::Type::I64, p, 32);
-  const mj::Value in_adj = b.load(mj::Type::I64, p, 40);
-  const mj::Value ld_in = b.load(mj::Type::I64, p, 48);
-
-  const mj::MemTag tag_s{/*alias=*/15, false, false};
-  // adjL row-major, adjA column-major (matches unblocked_cholesky_lambda).
-  const mj::Value adj_l = b.alloca_(kMaxDim * kMaxDim * 8, 16);
-  const mj::Value adj_a = b.alloca_(kMaxDim * kMaxDim * 8, 16);
-  ir_for(b, b.ci64(0), b.mul(n, n),
-         [&](mj::Value idx) { ir_store_d(b, b.cf64(0.0), adj_a, idx, tag_s); });
-  ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-    ir_for(b, b.ci64(0), b.add(i, b.ci64(1)), [&](mj::Value j) {
-      const mj::Value v = ir_load_d(b, out_adj, ir_idx2d(b, i, j, ld_out));
-      ir_store_d(b, v, adj_l, b.add(b.mul(i, n), j), tag_s);
-    });
-  });
-
-  ir_for_rev(b, b.ci64(0), n, [&](mj::Value i) {
-    ir_for_rev(b, b.ci64(0), b.add(i, b.ci64(1)), [&](mj::Value j) {
-      const mj::Value lij = ir_load_d(b, l_ptr, ir_idx2d(b, i, j, ldl));
-      const mj::Value ljj = ir_load_d(b, l_ptr, ir_idx2d(b, j, j, ldl));
-      const mj::Value adjl_ij_idx = b.add(b.mul(i, n), j);
-      const mj::Value adjl_ij = ir_load_d(b, adj_l, adjl_ij_idx, tag_s);
-      const mj::Value aij_slot = b.alloca_(8, 8);
-      ir_if_else(
-          b, b.cmp(mj::Cond::Eq, i, j),
-          [&]() {
-            b.store(b.div(b.mul(b.cf64(0.5), adjl_ij), lij), aij_slot, 0,
-                    tag_s);
-          },
-          [&]() {
-            b.store(b.div(adjl_ij, ljj), aij_slot, 0, tag_s);
-            const mj::Value adjl_jj_idx = b.add(b.mul(j, n), j);
-            const mj::Value adjl_jj = ir_load_d(b, adj_l, adjl_jj_idx, tag_s);
-            const mj::Value upd = b.div(b.mul(adjl_ij, lij), ljj);
-            ir_store_d(b, b.sub(adjl_jj, upd), adj_l, adjl_jj_idx, tag_s);
-          });
-      const mj::Value aij = b.load(mj::Type::F64, aij_slot, 0, tag_s);
-      ir_store_d(b, aij, adj_a, ir_idx2d(b, i, j, n), tag_s);
-      ir_for_rev(b, b.ci64(0), j, [&](mj::Value q) {
-        const mj::Value ljq = ir_load_d(b, l_ptr, ir_idx2d(b, j, q, ldl));
-        const mj::Value liq = ir_load_d(b, l_ptr, ir_idx2d(b, i, q, ldl));
-        const mj::Value idx_iq = b.add(b.mul(i, n), q);
-        const mj::Value idx_jq = b.add(b.mul(j, n), q);
-        ir_store_d(b,
-                   b.sub(ir_load_d(b, adj_l, idx_iq, tag_s), b.mul(aij, ljq)),
-                   adj_l, idx_iq, tag_s);
-        ir_store_d(b,
-                   b.sub(ir_load_d(b, adj_l, idx_jq, tag_s), b.mul(aij, liq)),
-                   adj_l, idx_jq, tag_s);
-      });
-    });
-  });
-
-  ir_for(b, b.ci64(0), n, [&](mj::Value c) {
-    ir_for(b, b.ci64(0), n, [&](mj::Value r) {
-      const mj::Value v = ir_load_d(b, adj_a, ir_idx2d(b, r, c, n), tag_s);
-      const mj::Value dst_idx = ir_idx2d(b, r, c, ld_in);
-      ir_store_d(b, b.add(ir_load_d(b, in_adj, dst_idx), v), in_adj, dst_idx);
-    });
-  });
-  b.ret(b.ci32(0));
-  return compile_fn(fn, target, code, err);
-}
-
 bool build_spd_fwd_gen(const mj::Target& target, bool left, mj::Code& code,
                        std::string* err) {
   mj::Function fn;
@@ -1543,6 +1286,34 @@ bool build_spd_bwd_gen(const mj::Target& target, bool left, mj::Code& code,
     });
   });
 
+  auto emit_spd_bwd_scalar_step = [&](mj::Value k_idx) {
+    auto idx2d = [&](mj::Value i, mj::Value ld) {
+      return left ? ir_idx2d(b, i, k_idx, ld) : ir_idx2d(b, k_idx, i, ld);
+    };
+    ir_for(b, b.ci64(0), n, [&](mj::Value i) {
+      ir_store_d(b, ir_load_d(b, g_ptr, idx2d(i, ldg)), v_buf, i, tag_s);
+    });
+    emit_fwd_sub_gen(b, n, l_buf, v_buf, tag_s);
+    emit_bwd_sub_lt_gen(b, n, l_buf, v_buf, tag_s);
+    ir_for(b, b.ci64(0), n, [&](mj::Value i) {
+      const mj::Value idx = idx2d(i, ld_ab);
+      const mj::Value yv = ir_load_d(b, v_buf, i, tag_s);
+      ir_store_d(b, b.add(ir_load_d(b, ab_ptr, idx), yv), ab_ptr, idx);
+    });
+    ir_if(b, div_var, [&]() {
+      ir_for(b, b.ci64(0), n, [&](mj::Value c) {
+        const mj::Value xc = ir_load_d(b, x_ptr, idx2d(c, ldx));
+        ir_for(b, b.ci64(0), n, [&](mj::Value r) {
+          const mj::Value yr = ir_load_d(b, v_buf, r, tag_s);
+          const mj::Value ridx = ir_idx2d(b, r, c, n);
+          ir_store_d(b,
+                     b.add(ir_load_d(b, rhs_buf, ridx, tag_s), b.mul(yr, xc)),
+                     rhs_buf, ridx, tag_s);
+        });
+      });
+    });
+  };
+
   ir_if_else(
       b, dvd_var,
       [&]() {
@@ -1612,60 +1383,12 @@ bool build_spd_bwd_gen(const mj::Target& target, bool left, mj::Code& code,
           b.br_cond(b.cmp(mj::Cond::Lt, rs, k), tb, {}, done_r, {});
 
           b.set_block(tb);
-          ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-            ir_store_d(b, ir_load_d(b, g_ptr, ir_idx2d(b, rs, i, ldg)), v_buf,
-                       i, tag_s);
-          });
-          emit_fwd_sub_gen(b, n, l_buf, v_buf, tag_s);
-          emit_bwd_sub_lt_gen(b, n, l_buf, v_buf, tag_s);
-          ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-            const mj::Value idx = ir_idx2d(b, rs, i, ld_ab);
-            const mj::Value yv = ir_load_d(b, v_buf, i, tag_s);
-            ir_store_d(b, b.add(ir_load_d(b, ab_ptr, idx), yv), ab_ptr, idx);
-          });
-          ir_if(b, div_var, [&]() {
-            ir_for(b, b.ci64(0), n, [&](mj::Value c) {
-              const mj::Value xc = ir_load_d(b, x_ptr, ir_idx2d(b, rs, c, ldx));
-              ir_for(b, b.ci64(0), n, [&](mj::Value r) {
-                const mj::Value yr = ir_load_d(b, v_buf, r, tag_s);
-                const mj::Value ridx = ir_idx2d(b, r, c, n);
-                ir_store_d(
-                    b, b.add(ir_load_d(b, rhs_buf, ridx, tag_s), b.mul(yr, xc)),
-                    rhs_buf, ridx, tag_s);
-              });
-            });
-          });
+          emit_spd_bwd_scalar_step(rs);
           b.br(th, {b.add(rs, b.ci64(1))});
 
           b.set_block(done_r);
         } else {
-          ir_for(b, b.ci64(0), k, [&](mj::Value j) {
-            ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-              ir_store_d(b, ir_load_d(b, g_ptr, ir_idx2d(b, i, j, ldg)), v_buf,
-                         i, tag_s);
-            });
-            emit_fwd_sub_gen(b, n, l_buf, v_buf, tag_s);
-            emit_bwd_sub_lt_gen(b, n, l_buf, v_buf, tag_s);
-            ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-              const mj::Value idx = ir_idx2d(b, i, j, ld_ab);
-              const mj::Value yv = ir_load_d(b, v_buf, i, tag_s);
-              ir_store_d(b, b.add(ir_load_d(b, ab_ptr, idx), yv), ab_ptr, idx);
-            });
-            ir_if(b, div_var, [&]() {
-              ir_for(b, b.ci64(0), n, [&](mj::Value c) {
-                const mj::Value xc =
-                    ir_load_d(b, x_ptr, ir_idx2d(b, c, j, ldx));
-                ir_for(b, b.ci64(0), n, [&](mj::Value r) {
-                  const mj::Value yr = ir_load_d(b, v_buf, r, tag_s);
-                  const mj::Value ridx = ir_idx2d(b, r, c, n);
-                  ir_store_d(
-                      b,
-                      b.add(ir_load_d(b, rhs_buf, ridx, tag_s), b.mul(yr, xc)),
-                      rhs_buf, ridx, tag_s);
-                });
-              });
-            });
-          });
+          ir_for(b, b.ci64(0), k, emit_spd_bwd_scalar_step);
         }
         ir_if(b, div_var, [&]() {
           ir_for(b, b.ci64(0), n, [&](mj::Value c) {
@@ -1761,88 +1484,44 @@ bool build_trsm_gen(const mj::Target& target, mj::Code& code,
     return ir_load_d(b, a_ptr, ir_idx2d(b, rr, cc, lda));
   };
 
-  ir_if_else(
-      b, left,
-      [&]() {
-        // op(A) * X = B
-        ir_for(b, b.ci64(0), k, [&](mj::Value j) {
-          ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-            ir_store_d(b, ir_load_d(b, b_ptr, ir_idx2d(b, i, j, ldb)), v_buf, i,
-                       tag_s);
+  auto emit_sub_loop = [&](bool forward, bool trans_a_read) {
+    auto body = [&](mj::Value i) {
+      const mj::Value start = forward ? b.ci64(0) : b.add(i, b.ci64(1));
+      const mj::Value end = forward ? i : n;
+      const mj::Value s = ir_fold(
+          b, start, end, ir_load_d(b, v_buf, i, tag_s),
+          [&](mj::Value q, mj::Value acc) {
+            const mj::Value a = trans_a_read ? read_a(q, i) : read_a(i, q);
+            return b.sub(acc, b.mul(a, ir_load_d(b, v_buf, q, tag_s)));
           });
-          ir_if_else(
-              b, eff_lower_left,
-              [&]() {
-                ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-                  const mj::Value s = ir_fold(
-                      b, b.ci64(0), i, ir_load_d(b, v_buf, i, tag_s),
-                      [&](mj::Value q, mj::Value acc) {
-                        return b.sub(acc, b.mul(read_a(i, q),
-                                                ir_load_d(b, v_buf, q, tag_s)));
-                      });
-                  const mj::Value d = b.select(unit, b.cf64(1.0), read_a(i, i));
-                  ir_store_d(b, b.div(s, d), v_buf, i, tag_s);
-                });
-              },
-              [&]() {
-                ir_for_rev(b, b.ci64(0), n, [&](mj::Value i) {
-                  const mj::Value s = ir_fold(
-                      b, b.add(i, b.ci64(1)), n, ir_load_d(b, v_buf, i, tag_s),
-                      [&](mj::Value q, mj::Value acc) {
-                        return b.sub(acc, b.mul(read_a(i, q),
-                                                ir_load_d(b, v_buf, q, tag_s)));
-                      });
-                  const mj::Value d = b.select(unit, b.cf64(1.0), read_a(i, i));
-                  ir_store_d(b, b.div(s, d), v_buf, i, tag_s);
-                });
-              });
-          ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-            ir_store_d(b, ir_load_d(b, v_buf, i, tag_s), b_ptr,
-                       ir_idx2d(b, i, j, ldb));
-          });
-        });
-      },
-      [&]() {
-        // X * op(A) = B  <=>  op(A)^T * X^T = B^T
-        ir_for(b, b.ci64(0), k, [&](mj::Value r) {
-          ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-            ir_store_d(b, ir_load_d(b, b_ptr, ir_idx2d(b, r, i, ldb)), v_buf, i,
-                       tag_s);
-          });
-          ir_if_else(
-              b, eff_lower_left,
-              [&]() {
-                // op(A) lower => op(A)^T upper => back substitution
-                ir_for_rev(b, b.ci64(0), n, [&](mj::Value i) {
-                  const mj::Value s = ir_fold(
-                      b, b.add(i, b.ci64(1)), n, ir_load_d(b, v_buf, i, tag_s),
-                      [&](mj::Value q, mj::Value acc) {
-                        return b.sub(acc, b.mul(read_a(q, i),
-                                                ir_load_d(b, v_buf, q, tag_s)));
-                      });
-                  const mj::Value d = b.select(unit, b.cf64(1.0), read_a(i, i));
-                  ir_store_d(b, b.div(s, d), v_buf, i, tag_s);
-                });
-              },
-              [&]() {
-                // op(A) upper => op(A)^T lower => forward substitution
-                ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-                  const mj::Value s = ir_fold(
-                      b, b.ci64(0), i, ir_load_d(b, v_buf, i, tag_s),
-                      [&](mj::Value q, mj::Value acc) {
-                        return b.sub(acc, b.mul(read_a(q, i),
-                                                ir_load_d(b, v_buf, q, tag_s)));
-                      });
-                  const mj::Value d = b.select(unit, b.cf64(1.0), read_a(i, i));
-                  ir_store_d(b, b.div(s, d), v_buf, i, tag_s);
-                });
-              });
-          ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-            ir_store_d(b, ir_load_d(b, v_buf, i, tag_s), b_ptr,
-                       ir_idx2d(b, r, i, ldb));
-          });
-        });
+      const mj::Value d = b.select(unit, b.cf64(1.0), read_a(i, i));
+      ir_store_d(b, b.div(s, d), v_buf, i, tag_s);
+    };
+    if (forward)
+      ir_for(b, b.ci64(0), n, body);
+    else
+      ir_for_rev(b, b.ci64(0), n, body);
+  };
+
+  auto emit_side = [&](bool is_left) {
+    auto idx_b = [&](mj::Value i, mj::Value k_idx) {
+      return is_left ? ir_idx2d(b, i, k_idx, ldb) : ir_idx2d(b, k_idx, i, ldb);
+    };
+    ir_for(b, b.ci64(0), k, [&](mj::Value k_idx) {
+      ir_for(b, b.ci64(0), n, [&](mj::Value i) {
+        ir_store_d(b, ir_load_d(b, b_ptr, idx_b(i, k_idx)), v_buf, i, tag_s);
       });
+      ir_if_else(
+          b, eff_lower_left, [&]() { emit_sub_loop(is_left, !is_left); },
+          [&]() { emit_sub_loop(!is_left, !is_left); });
+      ir_for(b, b.ci64(0), n, [&](mj::Value i) {
+        ir_store_d(b, ir_load_d(b, v_buf, i, tag_s), b_ptr, idx_b(i, k_idx));
+      });
+    });
+  };
+
+  // Left: op(A) * X = B. Right: X * op(A) = B <=> op(A)^T * X^T = B^T.
+  ir_if_else(b, left, [&]() { emit_side(true); }, [&]() { emit_side(false); });
 
   b.ret(b.ci32(0));
   return compile_fn(fn, target, code, err);
@@ -1976,6 +1655,33 @@ bool build_orgqr_gen(const mj::Target& target, mj::Code& code,
   return compile_fn(fn, target, code, err);
 }
 
+// Applies Householder reflector H_j = I - tau[j] * v_j * v_j^T in place on
+// vec_buf (skipping tau[j] == 0 so zero * Inf cannot turn finite entries into
+// NaN).
+void emit_apply_reflector_gen(mj::Builder& b, mj::Value n, mj::Value j,
+                              mj::Value qr_buf, mj::Value tau_buf,
+                              mj::Value vec_buf, mj::MemTag tag_s) {
+  const mj::Value tau_j = ir_load_d(b, tau_buf, j, tag_s);
+  ir_if(b, b.cmp(mj::Cond::Ne, tau_j, b.cf64(0.0)), [&]() {
+    const mj::Value j1 = b.add(j, b.ci64(1));
+    const mj::Value dot =
+        ir_fold(b, j1, n, ir_load_d(b, vec_buf, j, tag_s),
+                [&](mj::Value i, mj::Value acc) {
+                  const mj::Value vi =
+                      ir_load_d(b, qr_buf, ir_idx2d(b, i, j, n), tag_s);
+                  const mj::Value wi = ir_load_d(b, vec_buf, i, tag_s);
+                  return b.add(acc, b.mul(vi, wi));
+                });
+    const mj::Value s = b.mul(tau_j, dot);
+    ir_store_d(b, b.sub(ir_load_d(b, vec_buf, j, tag_s), s), vec_buf, j, tag_s);
+    ir_for(b, j1, n, [&](mj::Value i) {
+      const mj::Value vi = ir_load_d(b, qr_buf, ir_idx2d(b, i, j, n), tag_s);
+      ir_store_d(b, b.sub(ir_load_d(b, vec_buf, i, tag_s), b.mul(s, vi)),
+                 vec_buf, i, tag_s);
+    });
+  });
+}
+
 bool build_qr_fwd_gen(const mj::Target& target, mj::Code& code,
                       std::string* err) {
   mj::Function fn;
@@ -2024,9 +1730,9 @@ bool build_qr_fwd_gen(const mj::Target& target, mj::Code& code,
       ir_fold(b, b.ci64(1), n, r0_abs, [&](mj::Value i, mj::Value acc) {
         const mj::Value ar =
             b.abs(ir_load_d(b, qr_buf, ir_idx2d(b, i, i, n), tag_s));
-        return b.select(b.cmp(mj::Cond::Le, ar, acc), ar, acc);
+        return ir_min2(b, ar, acc);
       });
-  b.trap_if(b.cmp(mj::Cond::Le, min_r, b.mul(b.cf64(1e-4), max_r)), 1);
+  emit_diag_cond_trap(b, min_r, max_r, 1e-4);
 
   const mj::Value save = b.band(b.cmp(mj::Cond::Ne, qr_out, b.ci64(0)),
                                 b.cmp(mj::Cond::Ne, tau_out, b.ci64(0)));
@@ -2046,26 +1752,7 @@ bool build_qr_fwd_gen(const mj::Target& target, mj::Code& code,
     });
     // Apply Q^T = H_{n-1} ... H_0
     ir_for(b, b.ci64(0), n, [&](mj::Value j) {
-      const mj::Value tau_j = ir_load_d(b, tau_buf, j, tag_s);
-      ir_if(b, b.cmp(mj::Cond::Ne, tau_j, b.cf64(0.0)), [&]() {
-        const mj::Value j1 = b.add(j, b.ci64(1));
-        const mj::Value dot =
-            ir_fold(b, j1, n, ir_load_d(b, w_buf, j, tag_s),
-                    [&](mj::Value i, mj::Value acc) {
-                      const mj::Value vi =
-                          ir_load_d(b, qr_buf, ir_idx2d(b, i, j, n), tag_s);
-                      const mj::Value wi = ir_load_d(b, w_buf, i, tag_s);
-                      return b.add(acc, b.mul(vi, wi));
-                    });
-        const mj::Value s = b.mul(tau_j, dot);
-        ir_store_d(b, b.sub(ir_load_d(b, w_buf, j, tag_s), s), w_buf, j, tag_s);
-        ir_for(b, j1, n, [&](mj::Value i) {
-          const mj::Value vi =
-              ir_load_d(b, qr_buf, ir_idx2d(b, i, j, n), tag_s);
-          ir_store_d(b, b.sub(ir_load_d(b, w_buf, i, tag_s), b.mul(s, vi)),
-                     w_buf, i, tag_s);
-        });
-      });
+      emit_apply_reflector_gen(b, n, j, qr_buf, tau_buf, w_buf, tag_s);
     });
     // Back-substitute R * x = w
     ir_for_rev(b, b.ci64(0), n, [&](mj::Value i) {
@@ -2163,26 +1850,7 @@ bool build_qr_bwd_gen(const mj::Target& target, mj::Code& code,
     });
     // Apply Q = H_0 ... H_{n-1}
     ir_for_rev(b, b.ci64(0), n, [&](mj::Value j) {
-      const mj::Value tau_j = ir_load_d(b, tau_buf, j, tag_s);
-      ir_if(b, b.cmp(mj::Cond::Ne, tau_j, b.cf64(0.0)), [&]() {
-        const mj::Value j1 = b.add(j, b.ci64(1));
-        const mj::Value dot =
-            ir_fold(b, j1, n, ir_load_d(b, z_buf, j, tag_s),
-                    [&](mj::Value i, mj::Value acc) {
-                      const mj::Value vi =
-                          ir_load_d(b, qr_buf, ir_idx2d(b, i, j, n), tag_s);
-                      const mj::Value zi = ir_load_d(b, z_buf, i, tag_s);
-                      return b.add(acc, b.mul(vi, zi));
-                    });
-        const mj::Value s = b.mul(tau_j, dot);
-        ir_store_d(b, b.sub(ir_load_d(b, z_buf, j, tag_s), s), z_buf, j, tag_s);
-        ir_for(b, j1, n, [&](mj::Value i) {
-          const mj::Value vi =
-              ir_load_d(b, qr_buf, ir_idx2d(b, i, j, n), tag_s);
-          ir_store_d(b, b.sub(ir_load_d(b, z_buf, i, tag_s), b.mul(s, vi)),
-                     z_buf, i, tag_s);
-        });
-      });
+      emit_apply_reflector_gen(b, n, j, qr_buf, tau_buf, z_buf, tag_s);
     });
     ir_if(b, dvd_var, [&]() {
       ir_for(b, b.ci64(0), n, [&](mj::Value r) {
@@ -2208,175 +1876,97 @@ bool build_qr_bwd_gen(const mj::Target& target, mj::Code& code,
   return compile_fn(fn, target, code, err);
 }
 
-bool build_mnc_fwd_gen(const mj::Target& target, mj::Code& code,
-                       std::string* err) {
-  mj::Function fn;
-  const mj::Sig sig{mj::Type::I32, {mj::Type::I64}, 0b1};
-  mj::Builder b(fn, target.f64_lanes(), sig);
-  const mj::Value p = b.arg(0);
-  const mj::Value n = b.load(mj::Type::I64, p, 0);
-  const mj::Value y_ptr = b.load(mj::Type::I64, p, 8);
-  const mj::Value mu_ptr = b.load(mj::Type::I64, p, 16);
-  const mj::Value l_ptr = b.load(mj::Type::I64, p, 24);
-  const mj::Value scratch = b.load(mj::Type::I64, p, 32);
-  const mj::Value out_quad = b.load(mj::Type::I64, p, 40);
-  const mj::Value flags = b.load(mj::Type::I32, p, 48);
-
-  const mj::MemTag tag_s{/*alias=*/15, false, false};
-  const mj::Value h_buf = b.alloca_(kMaxDim * 8, 16);
-  const mj::Value s_buf = b.alloca_(kMaxDim * 8, 16);
-  const mj::Value inv_buf = b.alloca_(kMaxDim * kMaxDim * 8, 16);
-
-  ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-    // Subnormal or non-finite L diagonals diverge between division and
-    // LAPACK reciprocal-first solve (e.g. 0 * (1 / 1e-310) = NaN).
-    const mj::Value lii = ir_load_d(b, l_ptr, ir_idx2d(b, i, i, n));
-    b.trap_if(b.bor(ir_is_not_finite(b, lii),
-                    b.cmp(mj::Cond::Lt, lii, b.cf64(1e-300))),
-              1);
-    ir_store_d(b, b.sub(ir_load_d(b, y_ptr, i), ir_load_d(b, mu_ptr, i)), h_buf,
-               i, tag_s);
-  });
-  emit_fwd_sub_gen(b, n, l_ptr, h_buf, tag_s);
-
-  const mj::Value quad =
-      ir_fold(b, b.ci64(0), n, b.cf64(0.0), [&](mj::Value i, mj::Value acc) {
-        const mj::Value hi = ir_load_d(b, h_buf, i, tag_s);
-        return b.add(acc, b.mul(hi, hi));
-      });
-  b.store(b.mul(b.cf64(-0.5), quad), out_quad, 0);
-
-  ir_if(b, b.band(flags, b.ci32(8)), [&]() {
-    ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-      ir_store_d(b, ir_load_d(b, h_buf, i, tag_s), s_buf, i, tag_s);
-    });
-    emit_bwd_sub_lt_gen(b, n, l_ptr, s_buf, tag_s);
-
-    const mj::Value m0 = b.band(flags, b.ci32(1));
-    const mj::Value m1 = b.band(flags, b.ci32(2));
-    const mj::Value m2 = b.band(flags, b.ci32(4));
-    const mj::Value zero = b.cf64(0.0);
-    ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-      const mj::Value si = ir_load_d(b, s_buf, i, tag_s);
-      ir_store_d(b, b.select(m0, b.neg(si), zero), scratch, i);
-      ir_store_d(b, b.select(m1, si, zero), scratch, b.add(n, i));
-    });
-    const mj::Value base2 = ir_ptr_off(b, scratch, b.shl(n, b.ci64(1)));
-    ir_if_else(
-        b, m2,
-        [&]() {
-          ir_for(b, b.ci64(0), n, [&](mj::Value c) {
-            ir_for(b, b.ci64(0), n, [&](mj::Value r) {
-              ir_store_d(b,
-                         b.select(b.cmp(mj::Cond::Eq, r, c), b.cf64(1.0), zero),
-                         inv_buf, ir_idx2d(b, r, c, n), tag_s);
-            });
-            // Forward-solve L * inv_buf[:, c] = e_c
-            const mj::Value col_ptr = ir_ptr_off(b, inv_buf, b.mul(c, n));
-            emit_fwd_sub_gen(b, n, l_ptr, col_ptr, tag_s);
-          });
-          ir_for(b, b.ci64(0), n, [&](mj::Value c) {
-            const mj::Value hc = ir_load_d(b, h_buf, c, tag_s);
-            ir_for(b, b.ci64(0), n, [&](mj::Value r) {
-              const mj::Value sr = ir_load_d(b, s_buf, r, tag_s);
-              const mj::Value inv_cr =
-                  ir_load_d(b, inv_buf, ir_idx2d(b, c, r, n), tag_s);
-              const mj::Value pv = b.sub(b.mul(sr, hc), inv_cr);
-              b.trap_if(ir_is_not_finite(b, pv), 1);
-              ir_store_d(b, pv, base2, ir_idx2d(b, r, c, n));
-            });
-          });
-          ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-            b.trap_if(ir_is_not_finite(b, ir_load_d(b, s_buf, i, tag_s)), 1);
-          });
-        },
-        [&]() {
-          ir_for(b, b.ci64(0), b.mul(n, n),
-                 [&](mj::Value idx) { ir_store_d(b, zero, base2, idx); });
-        });
-  });
-
-  b.ret(b.ci32(0));
-  return compile_fn(fn, target, code, err);
-}
-
 // ---- Process-once fork-safe initialization --------------------------------
 
-template <typename FnPtr>
-bool install_one(SmallKernels* sk, const mj::Code& code, FnPtr& dst,
-                 std::string* err) {
-  mj::OwnedExecMem owned;
-  if (!owned.install(code, err)) return false;
-  sk->info.max_spills = std::max(sk->info.max_spills, code.spills);
-  sk->info.total_code_bytes += code.bytes.size();
-  sk->info.num_kernels += 1;
-  dst = owned.entry_as<FnPtr>();
-  sk->mems.push_back(std::move(owned));
-  return true;
-}
+struct KernelBatch {
+  struct Binding {
+    void* target;
+    void (*assign)(void*, const mj::OwnedExecSlab&, size_t);
+  };
+
+  std::vector<mj::Code> codes;
+  std::vector<Binding> bindings;
+
+  template <typename FnPtr>
+  bool add(mj::Code&& code, SmallKernels* sk, FnPtr& dst) {
+    sk->info.max_spills = std::max(sk->info.max_spills, code.spills);
+    sk->info.total_code_bytes += code.bytes.size();
+    sk->info.num_kernels += 1;
+    codes.push_back(std::move(code));
+    bindings.push_back({static_cast<void*>(&dst),
+                        [](void* p, const mj::OwnedExecSlab& slab, size_t i) {
+                          *static_cast<FnPtr*>(p) = slab.entry_as<FnPtr>(i);
+                        }});
+    return true;
+  }
+
+  bool install(SmallKernels& sk, std::string* err) {
+    if (!sk.slab.install(codes, err)) return false;
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      bindings[i].assign(bindings[i].target, sk.slab, i);
+    }
+    return true;
+  }
+};
 
 inline const SmallKernels* get_kernels() noexcept {
   return g_cache.get_or_init([](uint64_t, SmallKernels& sk) -> bool {
     const mj::Target target = mj::Target::host();
     if (!mj::host_can_run(target) || !mj::install_supported()) return false;
 
-    sk.mems.reserve(44);
     sk.info.available = true;
     sk.info.lanes = target.f64_lanes();
     sk.info.has_fma = target.has_fma;
     sk.info.max_spills = 0;
     sk.info.target_name = target.name();
 
+    KernelBatch batch;
+    batch.codes.reserve(41);
+    batch.bindings.reserve(41);
     mj::Code c;
     std::string err;
     for (int n = 1; n <= 4; ++n) {
       if (!build_potrf_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.potrf[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.potrf[n]) ||
           !build_spd_solve_left_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_l_fwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_l_fwd[n]) ||
           !build_spd_solve_right_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_r_fwd[n], &err) ||
-          !build_spd_solve_left_bwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_l_bwd[n], &err) ||
-          !build_spd_solve_right_bwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_r_bwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_r_fwd[n]) ||
+          !build_spd_solve_bwd_small(target, n, true, c, &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_l_bwd[n]) ||
+          !build_spd_solve_bwd_small(target, n, false, c, &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_r_bwd[n]) ||
           !build_qr_solve_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.qr_fwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.qr_fwd[n]) ||
           !build_qr_solve_bwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.qr_bwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.qr_bwd[n]) ||
           !build_mnc_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.mnc_fwd[n], &err)) {
+          !batch.add(std::move(c), &sk, sk.mnc_fwd[n])) {
         return false;
       }
     }
 
-    if (!build_potrf_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.potrf_gen, &err) ||
-        !build_chol_bwd_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.chol_bwd_gen, &err) ||
-        !build_spd_fwd_gen(target, true, c, &err) ||
-        !install_one(&sk, c, sk.spd_l_fwd_gen, &err) ||
+    if (!build_spd_fwd_gen(target, true, c, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_l_fwd_gen) ||
         !build_spd_fwd_gen(target, false, c, &err) ||
-        !install_one(&sk, c, sk.spd_r_fwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_r_fwd_gen) ||
         !build_spd_bwd_gen(target, true, c, &err) ||
-        !install_one(&sk, c, sk.spd_l_bwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_l_bwd_gen) ||
         !build_spd_bwd_gen(target, false, c, &err) ||
-        !install_one(&sk, c, sk.spd_r_bwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_r_bwd_gen) ||
         !build_trsm_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.trsm_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.trsm_gen) ||
         !build_geqrf_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.geqrf_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.geqrf_gen) ||
         !build_orgqr_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.orgqr_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.orgqr_gen) ||
         !build_qr_fwd_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.qr_fwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.qr_fwd_gen) ||
         !build_qr_bwd_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.qr_bwd_gen, &err) ||
-        !build_mnc_fwd_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.mnc_fwd_gen, &err)) {
+        !batch.add(std::move(c), &sk, sk.qr_bwd_gen)) {
       return false;
     }
-    return true;
+    return batch.install(sk, &err);
   });
 }
 
@@ -2408,12 +1998,10 @@ bool can_handle(int64_t n) noexcept {
 int potrf_lower(int64_t n, const double* a, int64_t lda, double* l, int64_t ldl,
                 double sym_tol) noexcept {
 #ifdef VECLIFT_SMALL_LINALG_BACKEND
-  if (n < 1 || n > kMaxDim || !a || !l || lda < n || ldl < n) return -1;
+  if (n < 1 || n > 4 || !a || !l || lda != n || ldl != n) return -1;
   const SmallKernels* sk = get_kernels();
   if (!sk) return -1;
-  if (n <= 4 && lda == n && ldl == n) return sk->potrf[n](a, l, sym_tol);
-  const GenPotrfArgs args{n, a, lda, l, ldl, sym_tol};
-  return sk->potrf_gen(&args);
+  return sk->potrf[n](a, l, sym_tol);
 #else
   (void)n;
   (void)a;
@@ -2421,28 +2009,6 @@ int potrf_lower(int64_t n, const double* a, int64_t lda, double* l, int64_t ldl,
   (void)l;
   (void)ldl;
   (void)sym_tol;
-  return -1;
-#endif
-}
-
-int chol_bwd(int64_t n, const double* l, int64_t ldl, const double* out_adj,
-             int64_t ld_out, double* in_adj, int64_t ld_in) noexcept {
-#ifdef VECLIFT_SMALL_LINALG_BACKEND
-  if (n < 1 || n > kMaxDim || !l || !out_adj || !in_adj || ldl < n ||
-      ld_out < n || ld_in < n)
-    return -1;
-  const SmallKernels* sk = get_kernels();
-  if (!sk) return -1;
-  const GenCholBwdArgs args{n, l, ldl, out_adj, ld_out, in_adj, ld_in};
-  return sk->chol_bwd_gen(&args);
-#else
-  (void)n;
-  (void)l;
-  (void)ldl;
-  (void)out_adj;
-  (void)ld_out;
-  (void)in_adj;
-  (void)ld_in;
   return -1;
 #endif
 }
@@ -2722,7 +2288,7 @@ int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
             unsigned mask, bool propto, bool record, double* scratch,
             double* out_logp) noexcept {
 #ifdef VECLIFT_SMALL_LINALG_BACKEND
-  if (n < 1 || n > kMaxDim || !y || !mu || !l || !out_logp) return -1;
+  if (n < 1 || n > 4 || !y || !mu || !l || !out_logp) return -1;
   if (record && !scratch) return -1;
   const SmallKernels* sk = get_kernels();
   if (!sk) return -1;
@@ -2734,11 +2300,7 @@ int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
   double quad = 0.0;
   const int32_t flags = static_cast<int32_t>((mask & 7u) | (record ? 8u : 0u));
   // If !record, we don't need partials; only compute log_det when needed.
-  const int rc =
-      (n <= 4) ? sk->mnc_fwd[n](y, mu, l, scratch, &quad, flags) : [&]() {
-        const GenMncArgs args{n, y, mu, l, scratch, &quad, flags};
-        return sk->mnc_fwd_gen(&args);
-      }();
+  const int rc = sk->mnc_fwd[n](y, mu, l, scratch, &quad, flags);
   if (rc != 0) return rc;
   if (!propto || (mask & 4u)) {
     double log_det = 0.0;

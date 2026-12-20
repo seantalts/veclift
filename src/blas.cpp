@@ -25,7 +25,6 @@
 #define VECLIFT_BLAS_BACKEND 1
 #include "veclift/cache.hpp"
 #include "veclift/exec.hpp"
-#include "veclift/loop.hpp"
 #endif
 
 namespace veclift {
@@ -277,115 +276,14 @@ class AlignedScratch {
 using GebpFn = void (*)(int64_t k, const double* a_pack, const double* b_pack,
                         double* c, int64_t ldc, const double* alpha_beta);
 
-using DotFn = double (*)(const double* x, const double* y, int64_t n);
-using AxpyFn = void (*)(int64_t n, double alpha, const double* x, double* y);
-
 struct MicroKernels {
-  mj::OwnedExecMem mem_beta0;
-  mj::OwnedExecMem mem_betagen;
-  mj::OwnedExecMem mem_dot;
-  mj::OwnedExecMem mem_axpy;
+  mj::OwnedExecSlab slab;
   GebpFn beta0 = nullptr;
   GebpFn betagen = nullptr;
-  DotFn dot = nullptr;
-  AxpyFn axpy = nullptr;
   Info info{};
 };
 
 mj::OnceCache<MicroKernels> g_cache;
-
-bool build_dot_kernel(const mj::Target& target, mj::Code& code,
-                      std::string* err) {
-  const int W = target.f64_lanes();
-  mj::Function fn;
-  mj::Builder b(
-      fn, W,
-      mj::Sig{
-          mj::Type::F64, {mj::Type::I64, mj::Type::I64, mj::Type::I64}, 0b011});
-  const mj::Value px = b.arg(0);
-  const mj::Value py = b.arg(1);
-  const mj::Value n = b.arg(2);
-  const mj::MemTag tag_r = mj::loop::may_alias_ro();
-  const mj::Value z = b.splat(b.cf64(0.0));
-  mj::loop::SimdLoopConfig cfg{W, /*unroll4=*/false, /*unroll2=*/true};
-  auto out = mj::loop::emit_for_simd(
-      b, n, cfg, {mj::Type::F64V, mj::Type::F64V}, {z, z},
-      [&](mj::Value i, int unroll, const std::vector<mj::Value>& c) {
-        mj::Value s0 = c[0], s1 = c[1];
-        const mj::Value off = b.shl(i, b.ci64(3));
-        const mj::Value xp = b.add(px, off);
-        const mj::Value yp = b.add(py, off);
-        for (int u = 0; u < unroll; ++u) {
-          const int32_t disp = u * W * 8;
-          const mj::Value xv = b.load(mj::Type::F64V, xp, disp, tag_r);
-          const mj::Value yv = b.load(mj::Type::F64V, yp, disp, tag_r);
-          mj::Value& dst = (u & 1) ? s1 : s0;
-          dst = target.has_fma ? b.fma(xv, yv, dst, mj::FmaKind::MulAdd)
-                               : b.add(b.mul(xv, yv), dst);
-        }
-        return std::vector<mj::Value>{s0, s1};
-      },
-      [&](mj::Value i, const std::vector<mj::Value>& c) {
-        const mj::Value xv = b.load_idx(mj::Type::F64, px, i, 3, tag_r);
-        const mj::Value yv = b.load_idx(mj::Type::F64, py, i, 3, tag_r);
-        const mj::Value prod = b.mul(xv, yv);
-        const mj::Value s0 = b.insert(c[0], b.add(b.extract(c[0], 0), prod), 0);
-        return std::vector<mj::Value>{s0, c[1]};
-      });
-  b.ret(mj::loop::hsum_f64v(b, W, b.add(out[0], out[1])));
-  mj::CompileOptions opt;
-  opt.optimize = true;
-  opt.loop_align = 32;
-  return mj::compile(fn, target, code, err, opt);
-}
-
-bool build_axpy_kernel(const mj::Target& target, mj::Code& code,
-                       std::string* err) {
-  const int W = target.f64_lanes();
-  mj::Function fn;
-  mj::Builder b(
-      fn, W,
-      mj::Sig{mj::Type::Void,
-              {mj::Type::I64, mj::Type::F64, mj::Type::I64, mj::Type::I64},
-              0b1100});
-  const mj::Value n = b.arg(0);
-  const mj::Value alpha = b.arg(1);
-  const mj::Value px = b.arg(2);
-  const mj::Value py = b.arg(3);
-  const mj::Value av = b.splat(alpha);
-  const mj::MemTag tag_r = mj::loop::may_alias_ro();
-  const mj::MemTag tag_rw = mj::loop::may_alias_rw();
-  mj::loop::SimdLoopConfig cfg{W, /*unroll4=*/false, /*unroll2=*/true};
-  mj::loop::emit_for_simd(
-      b, n, cfg,
-      [&](mj::Value i, int unroll) {
-        const mj::Value off = b.shl(i, b.ci64(3));
-        const mj::Value xp = b.add(px, off);
-        const mj::Value yp = b.add(py, off);
-        for (int u = 0; u < unroll; ++u) {
-          const int32_t disp = u * W * 8;
-          const mj::Value xv = b.load(mj::Type::F64V, xp, disp, tag_r);
-          const mj::Value yv = b.load(mj::Type::F64V, yp, disp, tag_rw);
-          const mj::Value r = target.has_fma
-                                  ? b.fma(av, xv, yv, mj::FmaKind::MulAdd)
-                                  : b.add(b.mul(av, xv), yv);
-          b.store(r, yp, disp, tag_rw);
-        }
-      },
-      [&](mj::Value i) {
-        const mj::Value xv = b.load_idx(mj::Type::F64, px, i, 3, tag_r);
-        const mj::Value yv = b.load_idx(mj::Type::F64, py, i, 3, tag_rw);
-        const mj::Value r = target.has_fma
-                                ? b.fma(alpha, xv, yv, mj::FmaKind::MulAdd)
-                                : b.add(b.mul(alpha, xv), yv);
-        b.store_idx(r, py, i, 3, tag_rw);
-      });
-  b.ret();
-  mj::CompileOptions opt;
-  opt.optimize = true;
-  opt.loop_align = 32;
-  return mj::compile(fn, target, code, err, opt);
-}
 
 const MicroKernels* get_kernels() noexcept {
   return g_cache.get_or_init([](uint64_t, MicroKernels& mk) -> bool {
@@ -395,121 +293,81 @@ const MicroKernels* get_kernels() noexcept {
     int mr = 0, nr = 0;
     default_tile(target, &mr, &nr);
 
-    mj::Code c0, cg, cdot, caxpy;
+    mj::Code codes[2];
     std::string err;
-    if (!build_gebp_kernel(target, mr, nr, true, c0, &err) ||
-        !build_gebp_kernel(target, mr, nr, false, cg, &err) ||
-        !build_dot_kernel(target, cdot, &err) ||
-        !build_axpy_kernel(target, caxpy, &err)) {
+    if (!build_gebp_kernel(target, mr, nr, true, codes[0], &err) ||
+        !build_gebp_kernel(target, mr, nr, false, codes[1], &err)) {
       return false;
     }
-    if (!mk.mem_beta0.install(c0, &err) || !mk.mem_betagen.install(cg, &err) ||
-        !mk.mem_dot.install(cdot, &err) || !mk.mem_axpy.install(caxpy, &err)) {
+    if (!mk.slab.install(codes, 2, &err)) {
       return false;
     }
-    mk.beta0 = mk.mem_beta0.entry_as<GebpFn>();
-    mk.betagen = mk.mem_betagen.entry_as<GebpFn>();
-    mk.dot = mk.mem_dot.entry_as<DotFn>();
-    mk.axpy = mk.mem_axpy.entry_as<AxpyFn>();
+    mk.beta0 = mk.slab.entry_as<GebpFn>(0);
+    mk.betagen = mk.slab.entry_as<GebpFn>(1);
     mk.info.available = true;
     mk.info.mr = mr;
     mk.info.nr = nr;
     mk.info.lanes = lanes;
     mk.info.has_fma = target.has_fma;
-    mk.info.spills_beta0 = c0.spills;
-    mk.info.spills_betagen = cg.spills;
-    mk.info.code_bytes_beta0 = c0.bytes.size();
-    mk.info.code_bytes_betagen = cg.bytes.size();
+    mk.info.spills_beta0 = codes[0].spills;
+    mk.info.spills_betagen = codes[1].spills;
+    mk.info.code_bytes_beta0 = codes[0].bytes.size();
+    mk.info.code_bytes_betagen = codes[1].bytes.size();
     mk.info.target_name = target.name();
     return true;
   });
 }
 
 // ---- Packing routines ------------------------------------------------------
-// Pack an m x k panel of op(A) into column-major micro-panels of width mr.
-// Layout for micro-panel ic0: for p in [0, k): mr consecutive doubles.
-void pack_a(bool trans_a, int64_t m, int64_t k, const double* a, int64_t lda,
-            int64_t mr, double* dst) {
-  for (int64_t i = 0; i < m; i += mr) {
-    const int64_t ib = std::min(mr, m - i);
+// Pack a dim x k panel (or k x dim panel) into micro-panels of width `panel`.
+// Layout for micro-panel starting at i0: for p in [0, k): `panel` consecutive
+// doubles. When `col_contiguous` is true, src[i + p*ld] is contiguous along i;
+// otherwise src[p + i*ld] is contiguous along p.
+void pack_panel(bool col_contiguous, int64_t dim, int64_t k, const double* src,
+                int64_t ld, int64_t panel, double* dst) {
+  for (int64_t i = 0; i < dim; i += panel) {
+    const int64_t ib = std::min(panel, dim - i);
     double* out = dst + i * k;
-    if (!trans_a) {
-      if (ib == mr) {
+    if (col_contiguous) {
+      if (ib == panel) {
         for (int64_t p = 0; p < k; ++p) {
-          const double* col = a + i + p * lda;
-          std::memcpy(out, col, static_cast<size_t>(mr) * sizeof(double));
-          out += mr;
+          std::memcpy(out, src + i + p * ld,
+                      static_cast<size_t>(panel) * sizeof(double));
+          out += panel;
         }
       } else {
         for (int64_t p = 0; p < k; ++p) {
-          const double* col = a + i + p * lda;
-          std::memcpy(out, col, static_cast<size_t>(ib) * sizeof(double));
+          std::memcpy(out, src + i + p * ld,
+                      static_cast<size_t>(ib) * sizeof(double));
           std::memset(out + ib, 0,
-                      static_cast<size_t>(mr - ib) * sizeof(double));
-          out += mr;
+                      static_cast<size_t>(panel - ib) * sizeof(double));
+          out += panel;
         }
       }
     } else {
-      // op(A) = A^T: op(A)[i+r, p] = A[p, i+r].
-      // Tile over r and p so reads along columns of A stay cache-friendly.
+      // Tile over r and p so reads along columns of src stay cache-friendly.
       for (int64_t r = 0; r < ib; ++r) {
-        const double* col = a + (i + r) * lda;
+        const double* col = src + (i + r) * ld;
         double* dst_r = out + r;
         for (int64_t p = 0; p < k; ++p) {
-          dst_r[p * mr] = col[p];
+          dst_r[p * panel] = col[p];
         }
       }
-      if (ib < mr) {
+      if (ib < panel) {
         for (int64_t p = 0; p < k; ++p) {
-          std::memset(out + p * mr + ib, 0,
-                      static_cast<size_t>(mr - ib) * sizeof(double));
+          std::memset(out + p * panel + ib, 0,
+                      static_cast<size_t>(panel - ib) * sizeof(double));
         }
       }
     }
   }
 }
 
-// Pack a k x n panel of op(B) into row-major micro-panels of width nr.
-// Layout for micro-panel jc0: for p in [0, k): nr consecutive doubles.
-void pack_b(bool trans_b, int64_t k, int64_t n, const double* b, int64_t ldb,
-            int64_t nr, double* dst) {
-  for (int64_t j = 0; j < n; j += nr) {
-    const int64_t jb = std::min(nr, n - j);
-    double* out = dst + j * k;
-    if (trans_b) {
-      // op(B) = B^T: op(B)[p, j+c] = B[j+c, p] (contiguous down column p of B).
-      if (jb == nr) {
-        for (int64_t p = 0; p < k; ++p) {
-          const double* col = b + j + p * ldb;
-          std::memcpy(out, col, static_cast<size_t>(nr) * sizeof(double));
-          out += nr;
-        }
-      } else {
-        for (int64_t p = 0; p < k; ++p) {
-          const double* col = b + j + p * ldb;
-          std::memcpy(out, col, static_cast<size_t>(jb) * sizeof(double));
-          std::memset(out + jb, 0,
-                      static_cast<size_t>(nr - jb) * sizeof(double));
-          out += nr;
-        }
-      }
-    } else {
-      // op(B) = B: op(B)[p, j+c] = B[p, j+c] (contiguous down column j+c of B).
-      for (int64_t c = 0; c < jb; ++c) {
-        const double* col = b + (j + c) * ldb;
-        double* dst_c = out + c;
-        for (int64_t p = 0; p < k; ++p) {
-          dst_c[p * nr] = col[p];
-        }
-      }
-      if (jb < nr) {
-        for (int64_t p = 0; p < k; ++p) {
-          std::memset(out + p * nr + jb, 0,
-                      static_cast<size_t>(nr - jb) * sizeof(double));
-        }
-      }
-    }
+bool has_nonzero_tau(const double* tau, int64_t count, int64_t stride = 1) {
+  for (int64_t i = 0; i < count; ++i) {
+    if (tau[i * stride] != 0.0) return true;
   }
+  return false;
 }
 
 void scale_matrix(int64_t m, int64_t n, double beta, double* c, int64_t ldc) {
@@ -588,13 +446,13 @@ void gemm_impl(const MicroKernels* mk, bool trans_a, bool trans_b, int64_t m,
       const GebpFn micro = b_zero ? mk->beta0 : mk->betagen;
 
       const double* b_ptr = trans_b ? (b + jc + pc * ldb) : (b + pc + jc * ldb);
-      pack_b(trans_b, kc, nc, b_ptr, ldb, nr, b_pack);
+      pack_panel(trans_b, nc, kc, b_ptr, ldb, nr, b_pack);
 
       for (int64_t ic = 0; ic < m; ic += mc_max) {
         const int64_t mc = std::min(mc_max, m - ic);
         const double* a_ptr =
             trans_a ? (a + pc + ic * lda) : (a + ic + pc * lda);
-        pack_a(trans_a, mc, kc, a_ptr, lda, mr, a_pack);
+        pack_panel(!trans_a, mc, kc, a_ptr, lda, mr, a_pack);
 
         for (int64_t jr = 0; jr < nc; jr += nr) {
           const int64_t jb = std::min(nr, nc - jr);
@@ -909,12 +767,12 @@ void syrk_impl(const MicroKernels* mk, bool lower, bool trans, int64_t n,
     const GebpFn micro = b_zero ? mk->beta0 : mk->betagen;
 
     const double* b_ptr = trans_b ? (a + pc * lda) : (a + pc);
-    pack_b(trans_b, kc, n, b_ptr, lda, nr, b_pack);
+    pack_panel(trans_b, n, kc, b_ptr, lda, nr, b_pack);
 
     for (int64_t ic = 0; ic < n; ic += mc_max) {
       const int64_t mc = std::min(mc_max, n - ic);
       const double* a_ptr = trans_a ? (a + pc + ic * lda) : (a + ic + pc * lda);
-      pack_a(trans_a, mc, kc, a_ptr, lda, mr, a_pack);
+      pack_panel(!trans_a, mc, kc, a_ptr, lda, mr, a_pack);
 
       for (int64_t jr = 0; jr < n; jr += nr) {
         const int64_t jb = std::min(nr, n - jr);
@@ -1098,14 +956,7 @@ void larfb_left(const MicroKernels* mk, bool trans, int64_t rm, int64_t rn,
   // When every reflector in the block has tau == 0, T is identically zero and
   // the block reflector is the identity; skip the trailing GEMMs so an Inf in
   // C is never multiplied by 0 to produce NaN.
-  bool any_nonzero_tau = false;
-  for (int64_t j = 0; j < jb; ++j) {
-    if (t[j + j * ldt] != 0.0) {
-      any_nonzero_tau = true;
-      break;
-    }
-  }
-  if (!any_nonzero_tau) return;
+  if (!has_nonzero_tau(t, jb, ldt + 1)) return;
   // work is rn x jb column-major: W = C^T * V
   // Step 1: W = C1^T (copy jb x rn top of C transposed into rn x jb)
   for (int64_t col = 0; col < jb; ++col) {
@@ -1233,24 +1084,9 @@ Info info() noexcept {
 
 Info compile_info(const char* target_name, int mr, int nr) noexcept {
   try {
-    if (!target_name) return Info{};
-    const std::string name(target_name);
     mj::Target target;
-    if (name == "x64-avx512")
-      target = mj::Target::x64_avx512(mj::Abi::SysV);
-    else if (name == "x64-avx512-win64")
-      target = mj::Target::x64_avx512(mj::Abi::Win64);
-    else if (name == "x64-avx2")
-      target = mj::Target::x64_avx2(mj::Abi::SysV);
-    else if (name == "x64-avx2-win64")
-      target = mj::Target::x64_avx2(mj::Abi::Win64);
-    else if (name == "x64-sse41")
-      target = mj::Target::x64_sse41(mj::Abi::SysV);
-    else if (name == "x64-sse2")
-      target = mj::Target::x64_sse2(mj::Abi::SysV);
-    else if (name == "a64-neon")
-      target = mj::Target::a64_neon(mj::Abi::AAPCS64);
-    else
+    if (!mj::Target::from_name(target_name, target) ||
+        target.isa == mj::Isa::Wasm)
       return Info{};
     if (mr <= 0 || nr <= 0) default_tile(target, &mr, &nr);
     if (mr <= 0 || nr <= 0 || (mr % target.f64_lanes()) != 0 || mr > kMaxMr ||
@@ -1312,32 +1148,6 @@ bool use_qr(int64_t m, int64_t n) noexcept {
   (void)m, (void)n;
   return false;
 #endif
-}
-
-double dot(int64_t n, const double* x, const double* y) noexcept {
-  if (n <= 0) return 0.0;
-#ifdef VECLIFT_BLAS_BACKEND
-  if (n >= 8) {
-    const MicroKernels* mk = get_kernels();
-    if (mk) return mk->dot(x, y, n);
-  }
-#endif
-  double s = 0.0;
-  for (int64_t i = 0; i < n; ++i) s += x[i] * y[i];
-  return s;
-}
-
-bool axpy(int64_t n, double alpha, const double* x, double* y) noexcept {
-  if (n <= 0 || alpha == 0.0) return true;
-#ifdef VECLIFT_BLAS_BACKEND
-  const MicroKernels* mk = get_kernels();
-  if (mk) {
-    mk->axpy(n, alpha, x, y);
-    return true;
-  }
-#endif
-  for (int64_t i = 0; i < n; ++i) y[i] += alpha * x[i];
-  return true;
 }
 
 bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
@@ -1498,19 +1308,10 @@ int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau) {
   for (int64_t j = 0; j < k_min; j += kNb) {
     const int64_t jb = std::min(kNb, k_min - j);
     geqr2(m - j, jb, a + j + j * lda, lda, tau + j);
-    if (j + jb < n) {
-      bool any_nonzero = false;
-      for (int64_t idx = 0; idx < jb; ++idx) {
-        if (tau[j + idx] != 0.0) {
-          any_nonzero = true;
-          break;
-        }
-      }
-      if (any_nonzero) {
-        larft_forward(m - j, jb, a + j + j * lda, lda, tau + j, t_mat, jb);
-        larfb_left(mk, /*trans=*/true, m - j, n - (j + jb), jb, a + j + j * lda,
-                   lda, t_mat, jb, a + j + (j + jb) * lda, lda, work);
-      }
+    if (j + jb < n && has_nonzero_tau(tau + j, jb)) {
+      larft_forward(m - j, jb, a + j + j * lda, lda, tau + j, t_mat, jb);
+      larfb_left(mk, /*trans=*/true, m - j, n - (j + jb), jb, a + j + j * lda,
+                 lda, t_mat, jb, a + j + (j + jb) * lda, lda, work);
     }
   }
   return 0;
@@ -1552,20 +1353,10 @@ int orgqr(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
   const int64_t last_j = ((k - 1) / kNb) * kNb;
   for (int64_t j = last_j; j >= 0; j -= kNb) {
     const int64_t jb = std::min(kNb, k - j);
-    if (j + jb < n) {
-      bool any_nonzero = false;
-      for (int64_t idx = 0; idx < jb; ++idx) {
-        if (tau[j + idx] != 0.0) {
-          any_nonzero = true;
-          break;
-        }
-      }
-      if (any_nonzero) {
-        larft_forward(m - j, jb, a + j + j * lda, lda, tau + j, t_mat, jb);
-        larfb_left(mk, /*trans=*/false, m - j, n - (j + jb), jb,
-                   a + j + j * lda, lda, t_mat, jb, a + j + (j + jb) * lda, lda,
-                   work);
-      }
+    if (j + jb < n && has_nonzero_tau(tau + j, jb)) {
+      larft_forward(m - j, jb, a + j + j * lda, lda, tau + j, t_mat, jb);
+      larfb_left(mk, /*trans=*/false, m - j, n - (j + jb), jb, a + j + j * lda,
+                 lda, t_mat, jb, a + j + (j + jb) * lda, lda, work);
     }
     org2r(m - j, jb, jb, a + j + j * lda, lda, tau + j);
     for (int64_t col = j; col < j + jb; ++col) {
